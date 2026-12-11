@@ -1,0 +1,5 @@
+{
+  "name": "rotter-worker",
+  "main": "rotter-worker.js",
+  "compatibility_date": "2026-12-01"
+}
