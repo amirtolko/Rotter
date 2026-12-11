@@ -12,44 +12,48 @@ export default {
       return new Response(null, { headers: corsHeaders });
     }
 
-    // בדיקת מטמון (Cache) ל-45 שניות כדי לא להציף את רוטר
-    const cache = caches.default;
-    const cacheKey = new Request(url.toString(), request);
-    let cachedResponse = await cache.match(cacheKey);
-    if (cachedResponse) {
-      return cachedResponse;
-    }
-
+    const isDebug = url.searchParams.get("debug") === "1";
     const threadUrl = url.searchParams.get("thread");
 
     try {
       if (threadUrl) {
-        // משיכת אשכול ספציפי ותגובות
         const target = threadUrl.startsWith("http")
           ? threadUrl
           : `https://rotter.net/forum/scoops1/${threadUrl}`;
-        const html = await fetchWindows1255(target);
+        const { html, status } = await fetchWindows1255(target);
+        if (isDebug) {
+          return new Response(JSON.stringify({ status, target, snippet: html.slice(0, 1500) }), { headers: corsHeaders });
+        }
         const threadData = parseThread(html, target);
-
-        const response = new Response(JSON.stringify(threadData), {
+        return new Response(JSON.stringify(threadData), {
           headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" },
         });
-        ctx.waitUntil(cache.put(cacheKey, response.clone()));
-        return response;
-      } else {
-        // משיכת עמוד הסקופים הראשי
-        const html = await fetchWindows1255("https://rotter.net/forum/scoops1/");
-        const threads = parseFeed(html);
-
-        const response = new Response(JSON.stringify({ threads }), {
-          headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" },
-        });
-        ctx.waitUntil(cache.put(cacheKey, response.clone()));
-        return response;
       }
+
+      // ניסיון משיכה מעמוד הסקופים הראשי
+      const targetUrl = "https://rotter.net/forum/scoops1/";
+      const { html, status, finalUrl } = await fetchWindows1255(targetUrl);
+
+      if (isDebug) {
+        return new Response(
+          JSON.stringify({
+            status,
+            finalUrl,
+            htmlLength: html.length,
+            snippet: html.slice(0, 2000),
+          }),
+          { headers: corsHeaders }
+        );
+      }
+
+      const threads = parseFeed(html);
+
+      return new Response(JSON.stringify({ threads, debugHint: threads.length === 0 ? "Add ?debug=1 to URL" : undefined }), {
+        headers: { ...corsHeaders, "Cache-Control": threads.length > 0 ? "public, max-age=45" : "no-store" },
+      });
     } catch (err) {
       return new Response(
-        JSON.stringify({ error: "Failed to fetch or parse Rotter", details: err.message }),
+        JSON.stringify({ error: "Worker error", details: err.message }),
         { status: 500, headers: corsHeaders }
       );
     }
@@ -58,14 +62,21 @@ export default {
 
 async function fetchWindows1255(targetUrl) {
   const res = await fetch(targetUrl, {
+    redirect: "follow",
     headers: {
-      "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
-      "Accept": "text/html,application/xhtml+xml",
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
+      "Referer": "https://rotter.net/",
     },
   });
   const buffer = await res.arrayBuffer();
   const decoder = new TextDecoder("windows-1255");
-  return decoder.decode(buffer);
+  return {
+    html: decoder.decode(buffer),
+    status: res.status,
+    finalUrl: res.url,
+  };
 }
 
 function cleanText(str) {
@@ -86,23 +97,21 @@ function cleanText(str) {
 
 function parseFeed(html) {
   const threads = [];
-  // חילוץ קישורים לאשכולות בפורמט הקלאסי של DCForum / רוטר
-  const linkRegex = /<a[^>]+href=["']([^"']*?(\d+\.shtml))["'][^>]*>([\s\S]*?)<\/a>/gi;
+  // תמיכה הן בקישורי .shtml והן בקישורי dcboard.cgi
+  const linkRegex = /<a[^>]+href=["']([^"']*?(?:(\d+\.shtml)|dcboard\.cgi\?[^"']*om=(\d+)[^"']*))["'][^>]*>([\s\S]*?)<\/a>/gi;
   const seen = new Set();
   let match;
 
   while ((match = linkRegex.exec(html)) !== null) {
     const rawHref = match[1];
-    const fileId = match[2];
-    const title = cleanText(match[3]);
+    const fileId = match[2] || `${match[3]}.shtml`;
+    const title = cleanText(match[4]);
 
-    // סינון קישורי מערכת או כותרות קצרות מדי
     if (!title || title.length < 6 || seen.has(fileId)) continue;
-    if (/^(הבא|הקודם|עמוד|תגובה|ארכיון|\d+)$/.test(title)) continue;
+    if (/^(הבא|הקודם|עמוד|תגובה|ארכיון|חדש|\d+)$/.test(title)) continue;
 
     seen.add(fileId);
 
-    // ניסיון לחלץ את שם הכותב, השעה ומספר התגובות מתוך השורה הסמוכה בטבלה
     const contextSlice = html.slice(Math.max(0, match.index - 250), Math.min(html.length, match.index + 650));
     const timeMatch = contextSlice.match(/(\d{1,2}:\d{2})/);
     const dateMatch = contextSlice.match(/(\d{1,2}\.\d{1,2}\.\d{2,4})/);
@@ -112,9 +121,16 @@ function parseFeed(html) {
     const isUrgent = /ראשוני|דחוף|מתפרץ|הותר לפרסום|חיסול|אזעקות/.test(title);
     const isExclusive = /בלעדי|פרסום ראשון|סקופ/.test(title);
 
+    let fullUrl = rawHref;
+    if (!rawHref.startsWith("http")) {
+      fullUrl = rawHref.startsWith("/")
+        ? `https://rotter.net${rawHref}`
+        : `https://rotter.net/forum/scoops1/${rawHref}`;
+    }
+
     threads.push({
       id: fileId,
-      url: rawHref.startsWith("http") ? rawHref : `https://rotter.net/forum/scoops1/${fileId}`,
+      url: fullUrl,
       title,
       author: authorMatch ? cleanText(authorMatch[1]) : "גולש רוטר",
       time: timeMatch ? timeMatch[1] : "",
@@ -134,17 +150,14 @@ function parseThread(html, sourceUrl) {
   const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
   const pageTitle = titleMatch ? cleanText(titleMatch[1]).replace(/ - רוטר\.נט.*$/, "") : "אשכול סקופים";
 
-  // פיצול לפי בלוקים של הודעות בפורום DCForum
   const blocks = html.split(/<table[^>]*width=["']?100%["']?[^>]*>/i);
   const posts = [];
 
   for (const block of blocks) {
-    // חיפוש בלוקים שמכילים תאריך ושעה של הודעה
     const metaMatch = block.match(/(\d{1,2}\.\d{1,2}\.\d{2,4})\s+(\d{1,2}:\d{2})/);
     if (!metaMatch) continue;
 
     const authorMatch = block.match(/<b>([^<]{2,30})<\/b>/i);
-    // ניסיון לחלץ את גוף ההודעה מתוך תאי הטבלה הפנימיים
     const tdMatches = [...block.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)];
     let longestBody = "";
 
