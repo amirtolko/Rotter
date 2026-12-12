@@ -12,7 +12,6 @@ export default {
       return new Response(null, { headers: corsHeaders });
     }
 
-    const isDebug = url.searchParams.get("debug") === "1";
     const threadUrl = url.searchParams.get("thread");
 
     try {
@@ -20,48 +19,79 @@ export default {
         const target = threadUrl.startsWith("http")
           ? threadUrl
           : `https://rotter.net/forum/scoops1/${threadUrl}`;
-        const { html, status } = await fetchWindows1255(target);
-        if (isDebug) {
-          return new Response(JSON.stringify({ status, target, snippet: html.slice(0, 1500) }), { headers: corsHeaders });
+
+        // Extract numeric ID (e.g. 881234 from 881234.shtml)
+        const idMatch = target.match(/(\d+)\.shtml/);
+        const candidates = [target];
+
+        if (idMatch) {
+          const msgId = idMatch[1];
+          // Try Rotter's lightweight printer-friendly / mobile views which often bypass Radware JS challenge
+          candidates.unshift(
+            `https://rotter.net/cgi-bin/forum/dcboard.cgi?az=printer_friendly&forum=scoops1&om=${msgId}`,
+            `https://rotter.net/forum/scoops1/${msgId}.shtml`
+          );
         }
-        const threadData = parseThread(html, target);
-        return new Response(JSON.stringify(threadData), {
-          headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" },
-        });
+
+        for (const candidateUrl of candidates) {
+          const { html } = await fetchWindows1255(candidateUrl);
+          if (!html.includes("goway.gif") && !html.includes("stormcaster.js") && html.length > 1500) {
+            const threadData = parseThread(html, target);
+            if (threadData.op && threadData.op.content && !threadData.op.content.includes("לא ניתן היה לחלץ")) {
+              return new Response(JSON.stringify(threadData), {
+                headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" },
+              });
+            }
+          }
+        }
+
+        // Fallback via AllOrigins proxy if direct Cloudflare IP is blocked
+        const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`;
+        const { html: proxyHtml } = await fetchWindows1255(proxyUrl);
+        if (!proxyHtml.includes("goway.gif") && !proxyHtml.includes("stormcaster.js") && proxyHtml.length > 1500) {
+          const threadData = parseThread(proxyHtml, target);
+          return new Response(JSON.stringify(threadData), {
+            headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" },
+          });
+        }
+
+        return new Response(
+          JSON.stringify({
+            title: "אשכול מוגן ברוטר.נט",
+            sourceUrl: target,
+            op: {
+              author: "רוטר.נט",
+              time: "",
+              content: "הפורום חוסם גישה אוטומטית לתגובות הפנימיות. לחץ על 'פתח ברוטר.נט' למעלה כדי לקרוא את כל התגובות בדפדפן.",
+            },
+            replies: [],
+          }),
+          { headers: corsHeaders }
+        );
       }
 
-      // 1. Try the static cached scoops mirror first (bypasses dynamic forum bot gate)
+      // Main feed endpoints
       const endpoints = [
-        "https://rotter.net/scoopscache.html",
         "https://rotter.net/rss/rotternews.xml",
+        "https://rotter.net/scoopscache.html",
         "https://rotter.net/forum/scoops1/",
       ];
 
-      let lastDebug = {};
       for (const endpoint of endpoints) {
-        const { html, status, finalUrl } = await fetchWindows1255(endpoint);
-        lastDebug = { endpoint, status, finalUrl, htmlLength: html.length, snippet: html.slice(0, 1500) };
-
-        // Skip if Radware bot block page is returned
-        if (html.includes("goway.gif") || html.includes("stormcaster.js")) {
-          continue;
-        }
+        const { html } = await fetchWindows1255(endpoint);
+        if (html.includes("goway.gif") || html.includes("stormcaster.js")) continue;
 
         const threads = endpoint.endsWith(".xml") ? parseRss(html) : parseFeed(html);
         if (threads.length > 0) {
-          if (isDebug) {
-            return new Response(JSON.stringify({ successEndpoint: endpoint, count: threads.length, sample: threads[0] }), { headers: corsHeaders });
-          }
           return new Response(JSON.stringify({ threads, source: endpoint }), {
             headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" },
           });
         }
       }
 
-      return new Response(
-        JSON.stringify({ threads: [], blocked: true, debug: isDebug ? lastDebug : "All endpoints blocked or empty" }),
-        { headers: { ...corsHeaders, "Cache-Control": "no-store" } }
-      );
+      return new Response(JSON.stringify({ threads: [], blocked: true }), {
+        headers: { ...corsHeaders, "Cache-Control": "no-store" },
+      });
     } catch (err) {
       return new Response(
         JSON.stringify({ error: "Worker error", details: err.message }),
@@ -83,11 +113,7 @@ async function fetchWindows1255(targetUrl) {
   });
   const buffer = await res.arrayBuffer();
   const decoder = new TextDecoder("windows-1255");
-  return {
-    html: decoder.decode(buffer),
-    status: res.status,
-    finalUrl: res.url,
-  };
+  return { html: decoder.decode(buffer), status: res.status };
 }
 
 function cleanText(str) {
@@ -116,10 +142,12 @@ function parseRss(xml) {
     const block = match[1];
     const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/i);
     const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
+    const descMatch = block.match(/<description>([\s\S]*?)<\/description>/i);
     const pubDateMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
 
     const title = titleMatch ? cleanText(titleMatch[1]) : "";
     const link = linkMatch ? cleanText(linkMatch[1]) : "";
+    const excerpt = descMatch ? cleanText(descMatch[1]) : "";
     if (!title || !link) continue;
 
     const idMatch = link.match(/(\d+\.shtml)/);
@@ -130,6 +158,7 @@ function parseRss(xml) {
       id: idMatch ? idMatch[1] : `rss-${threads.length}`,
       url: link,
       title,
+      excerpt,
       author: "רוטר.נט",
       time: pubDateMatch ? cleanText(pubDateMatch[1]).slice(17, 22) : "",
       date: "היום",
@@ -194,19 +223,6 @@ function parseFeed(html) {
 }
 
 function parseThread(html, sourceUrl) {
-  if (html.includes("goway.gif") || html.includes("stormcaster.js")) {
-    return {
-      title: "אשכול מוגן ברוטר.נט",
-      sourceUrl,
-      op: {
-        author: "רוטר.נט",
-        time: "",
-        content: "שרת הפורום חוסם גישה אוטומטית לתוכן הפנימי של האשכול. לחץ על 'פתח במקור' כדי לקרוא את התגובות ישירות בדפדפן.",
-      },
-      replies: [],
-    };
-  }
-
   const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
   const pageTitle = titleMatch ? cleanText(titleMatch[1]).replace(/ - רוטר\.נט.*$/, "") : "אשכול סקופים";
 
@@ -247,7 +263,7 @@ function parseThread(html, sourceUrl) {
     op: posts[0] || {
       author: "פותח האשכול",
       time: "",
-      content: "לא ניתן היה לחלץ את תוכן ההודעה הראשית. ניתן לפתוח את האשכול המקורי באתר.",
+      content: "לא ניתן היה לחלץ את תוכן ההודעה הראשית.",
     },
     replies: posts.slice(1),
   };
