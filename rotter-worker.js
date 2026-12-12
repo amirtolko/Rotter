@@ -20,49 +20,71 @@ export default {
           ? threadUrl
           : `https://rotter.net/forum/scoops1/${threadUrl}`;
 
-        // Extract numeric ID (e.g. 881234 from 881234.shtml)
         const idMatch = target.match(/(\d+)\.shtml/);
         const candidates = [target];
-
         if (idMatch) {
-          const msgId = idMatch[1];
-          // Try Rotter's lightweight printer-friendly / mobile views which often bypass Radware JS challenge
           candidates.unshift(
-            `https://rotter.net/cgi-bin/forum/dcboard.cgi?az=printer_friendly&forum=scoops1&om=${msgId}`,
-            `https://rotter.net/forum/scoops1/${msgId}.shtml`
+            `https://rotter.net/cgi-bin/forum/dcboard.cgi?az=printer_friendly&forum=scoops1&om=${idMatch[1]}`
           );
         }
 
+        // 1. Fast 3-second attempt to fetch full thread & replies
         for (const candidateUrl of candidates) {
-          const { html } = await fetchWindows1255(candidateUrl);
-          if (!html.includes("goway.gif") && !html.includes("stormcaster.js") && html.length > 1500) {
-            const threadData = parseThread(html, target);
-            if (threadData.op && threadData.op.content && !threadData.op.content.includes("לא ניתן היה לחלץ")) {
-              return new Response(JSON.stringify(threadData), {
-                headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" },
-              });
+          try {
+            const { html } = await fetchWithTimeout(candidateUrl, 3000);
+            if (!html.includes("goway.gif") && !html.includes("stormcaster.js") && html.length > 1500) {
+              const threadData = parseThread(html, target);
+              if (threadData.op && threadData.op.content && !threadData.op.content.includes("לא ניתן היה לחלץ")) {
+                return new Response(JSON.stringify(threadData), {
+                  headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" },
+                });
+              }
             }
+          } catch (e) {
+            // Timeout or blocked, move to fast RSS fallback
           }
         }
 
-        // Fallback via AllOrigins proxy if direct Cloudflare IP is blocked
-        const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`;
-        const { html: proxyHtml } = await fetchWindows1255(proxyUrl);
-        if (!proxyHtml.includes("goway.gif") && !proxyHtml.includes("stormcaster.js") && proxyHtml.length > 1500) {
-          const threadData = parseThread(proxyHtml, target);
-          return new Response(JSON.stringify(threadData), {
-            headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" },
-          });
-        }
+        // 2. Instant fallback: pull the full opening post from Rotter's RSS description
+        try {
+          const { html: rssXml } = await fetchWithTimeout("https://rotter.net/rss/rotternews.xml", 3000);
+          const rssItems = parseRss(rssXml);
+          const matchedItem = rssItems.find(
+            (item) => (idMatch && item.url.includes(idMatch[1])) || item.url === target
+          );
+
+          if (matchedItem) {
+            return new Response(
+              JSON.stringify({
+                title: matchedItem.title,
+                sourceUrl: target,
+                op: {
+                  author: matchedItem.author || "רוטר.נט",
+                  time: matchedItem.time || "היום",
+                  content: matchedItem.excerpt || matchedItem.title,
+                },
+                replies: [
+                  {
+                    id: 1,
+                    author: "מערכת רוטר רידר",
+                    time: "",
+                    content: "התגובות הפנימיות בפורום מוגנות מפני טעינה אוטומטית. לצפייה בכל התגובות לחץ על 'פתח ברוטר.נט' למעלה.",
+                  },
+                ],
+              }),
+              { headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" } }
+            );
+          }
+        } catch (e) {}
 
         return new Response(
           JSON.stringify({
-            title: "אשכול מוגן ברוטר.נט",
+            title: "סקופ ברוטר.נט",
             sourceUrl: target,
             op: {
               author: "רוטר.נט",
               time: "",
-              content: "הפורום חוסם גישה אוטומטית לתגובות הפנימיות. לחץ על 'פתח ברוטר.נט' למעלה כדי לקרוא את כל התגובות בדפדפן.",
+              content: "הגישה לתוכן האשכול מוגבלת בשרת הפורום. לחץ על 'פתח ברוטר.נט' למעלה לצפייה מלאה בדפדפן.",
             },
             replies: [],
           }),
@@ -74,19 +96,20 @@ export default {
       const endpoints = [
         "https://rotter.net/rss/rotternews.xml",
         "https://rotter.net/scoopscache.html",
-        "https://rotter.net/forum/scoops1/",
       ];
 
       for (const endpoint of endpoints) {
-        const { html } = await fetchWindows1255(endpoint);
-        if (html.includes("goway.gif") || html.includes("stormcaster.js")) continue;
+        try {
+          const { html } = await fetchWithTimeout(endpoint, 4000);
+          if (html.includes("goway.gif") || html.includes("stormcaster.js")) continue;
 
-        const threads = endpoint.endsWith(".xml") ? parseRss(html) : parseFeed(html);
-        if (threads.length > 0) {
-          return new Response(JSON.stringify({ threads, source: endpoint }), {
-            headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" },
-          });
-        }
+          const threads = endpoint.endsWith(".xml") ? parseRss(html) : parseFeed(html);
+          if (threads.length > 0) {
+            return new Response(JSON.stringify({ threads, source: endpoint }), {
+              headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" },
+            });
+          }
+        } catch (e) {}
       }
 
       return new Response(JSON.stringify({ threads: [], blocked: true }), {
@@ -101,19 +124,26 @@ export default {
   },
 };
 
-async function fetchWindows1255(targetUrl) {
-  const res = await fetch(targetUrl, {
-    redirect: "follow",
-    headers: {
-      "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1",
-      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-      "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
-      "Referer": "https://rotter.net/",
-    },
-  });
-  const buffer = await res.arrayBuffer();
-  const decoder = new TextDecoder("windows-1255");
-  return { html: decoder.decode(buffer), status: res.status };
+async function fetchWithTimeout(targetUrl, timeoutMs = 3500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(targetUrl, {
+      signal: controller.signal,
+      redirect: "follow",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": "https://rotter.net/",
+      },
+    });
+    const buffer = await res.arrayBuffer();
+    const decoder = new TextDecoder("windows-1255");
+    return { html: decoder.decode(buffer), status: res.status };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function cleanText(str) {
