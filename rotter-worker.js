@@ -30,27 +30,38 @@ export default {
         });
       }
 
-      // ניסיון משיכה מעמוד הסקופים הראשי
-      const targetUrl = "https://rotter.net/forum/scoops1/";
-      const { html, status, finalUrl } = await fetchWindows1255(targetUrl);
+      // 1. Try the static cached scoops mirror first (bypasses dynamic forum bot gate)
+      const endpoints = [
+        "https://rotter.net/scoopscache.html",
+        "https://rotter.net/rss/rotternews.xml",
+        "https://rotter.net/forum/scoops1/",
+      ];
 
-      if (isDebug) {
-        return new Response(
-          JSON.stringify({
-            status,
-            finalUrl,
-            htmlLength: html.length,
-            snippet: html.slice(0, 2000),
-          }),
-          { headers: corsHeaders }
-        );
+      let lastDebug = {};
+      for (const endpoint of endpoints) {
+        const { html, status, finalUrl } = await fetchWindows1255(endpoint);
+        lastDebug = { endpoint, status, finalUrl, htmlLength: html.length, snippet: html.slice(0, 1500) };
+
+        // Skip if Radware bot block page is returned
+        if (html.includes("goway.gif") || html.includes("stormcaster.js")) {
+          continue;
+        }
+
+        const threads = endpoint.endsWith(".xml") ? parseRss(html) : parseFeed(html);
+        if (threads.length > 0) {
+          if (isDebug) {
+            return new Response(JSON.stringify({ successEndpoint: endpoint, count: threads.length, sample: threads[0] }), { headers: corsHeaders });
+          }
+          return new Response(JSON.stringify({ threads, source: endpoint }), {
+            headers: { ...corsHeaders, "Cache-Control": "public, max-age=45" },
+          });
+        }
       }
 
-      const threads = parseFeed(html);
-
-      return new Response(JSON.stringify({ threads, debugHint: threads.length === 0 ? "Add ?debug=1 to URL" : undefined }), {
-        headers: { ...corsHeaders, "Cache-Control": threads.length > 0 ? "public, max-age=45" : "no-store" },
-      });
+      return new Response(
+        JSON.stringify({ threads: [], blocked: true, debug: isDebug ? lastDebug : "All endpoints blocked or empty" }),
+        { headers: { ...corsHeaders, "Cache-Control": "no-store" } }
+      );
     } catch (err) {
       return new Response(
         JSON.stringify({ error: "Worker error", details: err.message }),
@@ -64,7 +75,7 @@ async function fetchWindows1255(targetUrl) {
   const res = await fetch(targetUrl, {
     redirect: "follow",
     headers: {
-      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1",
       "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       "Accept-Language": "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7",
       "Referer": "https://rotter.net/",
@@ -82,6 +93,7 @@ async function fetchWindows1255(targetUrl) {
 function cleanText(str) {
   if (!str) return "";
   return str
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/gi, "$1")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<[^>]+>/g, " ")
     .replace(/&nbsp;/g, " ")
@@ -95,9 +107,44 @@ function cleanText(str) {
     .trim();
 }
 
+function parseRss(xml) {
+  const threads = [];
+  const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
+  let match;
+
+  while ((match = itemRegex.exec(xml)) !== null) {
+    const block = match[1];
+    const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/i);
+    const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
+    const pubDateMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
+
+    const title = titleMatch ? cleanText(titleMatch[1]) : "";
+    const link = linkMatch ? cleanText(linkMatch[1]) : "";
+    if (!title || !link) continue;
+
+    const idMatch = link.match(/(\d+\.shtml)/);
+    const isUrgent = /ראשוני|דחוף|מתפרץ|הותר לפרסום|חיסול|אזעקות/.test(title);
+    const isExclusive = /בלעדי|פרסום ראשון|סקופ/.test(title);
+
+    threads.push({
+      id: idMatch ? idMatch[1] : `rss-${threads.length}`,
+      url: link,
+      title,
+      author: "רוטר.נט",
+      time: pubDateMatch ? cleanText(pubDateMatch[1]).slice(17, 22) : "",
+      date: "היום",
+      repliesCount: 0,
+      badge: isUrgent ? "ראשוני" : isExclusive ? "בלעדי" : null,
+      urgent: isUrgent,
+    });
+
+    if (threads.length >= 60) break;
+  }
+  return threads;
+}
+
 function parseFeed(html) {
   const threads = [];
-  // תמיכה הן בקישורי .shtml והן בקישורי dcboard.cgi
   const linkRegex = /<a[^>]+href=["']([^"']*?(?:(\d+\.shtml)|dcboard\.cgi\?[^"']*om=(\d+)[^"']*))["'][^>]*>([\s\S]*?)<\/a>/gi;
   const seen = new Set();
   let match;
@@ -147,6 +194,19 @@ function parseFeed(html) {
 }
 
 function parseThread(html, sourceUrl) {
+  if (html.includes("goway.gif") || html.includes("stormcaster.js")) {
+    return {
+      title: "אשכול מוגן ברוטר.נט",
+      sourceUrl,
+      op: {
+        author: "רוטר.נט",
+        time: "",
+        content: "שרת הפורום חוסם גישה אוטומטית לתוכן הפנימי של האשכול. לחץ על 'פתח במקור' כדי לקרוא את התגובות ישירות בדפדפן.",
+      },
+      replies: [],
+    };
+  }
+
   const titleMatch = html.match(/<title>([\s\S]*?)<\/title>/i);
   const pageTitle = titleMatch ? cleanText(titleMatch[1]).replace(/ - רוטר\.נט.*$/, "") : "אשכול סקופים";
 
